@@ -1,0 +1,856 @@
+<html lang="ko"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>도구리 3D AR 체험</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/aframe/1.4.0/aframe.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/ar.js/2.2.2/aframe-ar.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/aframe/1.4.0/aframe-extras.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            font-family: 'Arial', sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            overflow: hidden;
+        }
+        
+        .ar-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1000;
+            pointer-events: none;
+        }
+        
+        .controls {
+            position: fixed;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 12px;
+            z-index: 1001;
+            pointer-events: all;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        
+        .control-btn {
+            background: rgba(255, 255, 255, 0.95);
+            border: 2px solid #4a90e2;
+            border-radius: 25px;
+            padding: 10px 18px;
+            color: #333;
+            font-weight: 600;
+            font-size: 14px;
+            cursor: pointer;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15);
+            backdrop-filter: blur(10px);
+        }
+        
+        .control-btn:hover {
+            background: #4a90e2;
+            color: white;
+            transform: translateY(-3px);
+            box-shadow: 0 8px 25px rgba(74, 144, 226, 0.4);
+        }
+        
+        .control-btn.active {
+            background: #4a90e2;
+            color: white;
+        }
+        
+        .info-panel {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            background: rgba(0, 0, 0, 0.85);
+            color: white;
+            padding: 20px;
+            border-radius: 15px;
+            max-width: 320px;
+            z-index: 1001;
+            pointer-events: all;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        .info-panel h3 {
+            margin: 0 0 15px 0;
+            color: #4a90e2;
+            font-size: 18px;
+        }
+        
+        .info-panel p {
+            margin: 8px 0;
+            line-height: 1.4;
+            font-size: 14px;
+        }
+        
+        .status-indicator {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: rgba(255, 87, 87, 0.9);
+            color: white;
+            padding: 12px 20px;
+            border-radius: 25px;
+            z-index: 1001;
+            font-weight: bold;
+            transition: all 0.3s ease;
+            backdrop-filter: blur(10px);
+        }
+        
+        .status-indicator.active {
+            background: rgba(76, 217, 100, 0.9);
+            animation: pulse 2s infinite;
+        }
+        
+        @keyframes pulse {
+            0% { transform: scale(1); }
+            50% { transform: scale(1.05); }
+            100% { transform: scale(1); }
+        }
+        
+        .doguri-title {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: linear-gradient(45deg, #4a90e2, #7b68ee);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            font-size: 2.5rem;
+            font-weight: bold;
+            z-index: 1002;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+            animation: fadeOut 3s ease-in-out forwards;
+        }
+        
+        @keyframes fadeOut {
+            0% { opacity: 1; }
+            70% { opacity: 1; }
+            100% { opacity: 0; visibility: hidden; }
+        }
+        
+        .loading {
+            position: fixed;
+            top: 60%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 16px;
+            z-index: 1003;
+            text-align: center;
+            animation: fadeOut 3s ease-in-out forwards;
+        }
+        
+        .model-info {
+            position: fixed;
+            bottom: 120px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(0, 0, 0, 0.8);
+            color: white;
+            padding: 15px 25px;
+            border-radius: 20px;
+            z-index: 1001;
+            font-size: 14px;
+            text-align: center;
+            backdrop-filter: blur(10px);
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+        
+        .model-info.show {
+            opacity: 1;
+        }
+        
+        .scale-slider {
+            position: fixed;
+            right: 20px;
+            top: 50%;
+            transform: translateY(-50%) rotate(-90deg);
+            z-index: 1001;
+            pointer-events: all;
+        }
+        
+        @media (max-width: 768px) {
+            .info-panel {
+                max-width: 280px;
+                font-size: 13px;
+                padding: 15px;
+            }
+            
+            .controls {
+                bottom: 20px;
+                gap: 8px;
+            }
+            
+            .control-btn {
+                padding: 8px 14px;
+                font-size: 12px;
+            }
+            
+            .doguri-title {
+                font-size: 2rem;
+            }
+            
+            .scale-slider {
+                display: none;
+            }
+        }
+    </style>
+</head>
+<body id="artifacts-component-root-html">
+    <div class="doguri-title">🐕 도구리 AR</div>
+    <div class="loading" id="loading">
+        도구리 3D 모델 로딩 중...<br>
+        <small>잠시만 기다려주세요</small>
+    </div>
+    
+    <div class="ar-overlay">
+        <div class="info-panel" id="infoPanel">
+            <h3>🎯 도구리 AR 가이드</h3>
+            <p><strong>📱 사용법:</strong></p>
+            <p>• 카메라를 마커에 비춰보세요</p>
+            <p>• 충분한 조명을 확보해주세요</p>
+            <p>• 마커에서 30-50cm 거리 유지</p>
+            <p><strong>🎮 조작법:</strong></p>
+            <p>• 하단 버튼으로 도구리를 조작하세요</p>
+            <p>• 화면을 터치하면 크기가 변경됩니다</p>
+        </div>
+        
+        <div class="status-indicator" id="status">
+            마커 탐색 중
+        </div>
+        
+        <div class="model-info" id="modelInfo">
+            🐕 도구리와 함께 놀아보세요!
+        </div>
+        
+        <input type="range" class="scale-slider" id="scaleSlider" min="0.5" max="3" step="0.1" value="1" title="크기 조절">
+        
+        <div class="controls">
+            <button class="control-btn" onclick="resetDoguri()" title="도구리 초기화">
+                🔄 리셋
+            </button>
+            <button class="control-btn" onclick="toggleAnimation()" id="animBtn" title="애니메이션 토글">
+                ⏸️ 일시정지
+            </button>
+            <button class="control-btn" onclick="makeDoguriBigger()" title="도구리 크게">
+                🔍 확대
+            </button>
+            <button class="control-btn" onclick="makeDoguriBounce()" title="도구리 점프">
+                ⬆️ 점프
+            </button>
+            <button class="control-btn" onclick="spinDoguri()" title="도구리 회전">
+                🌀 회전
+            </button>
+            <button class="control-btn" onclick="toggleInfo()" title="정보 토글">
+                ℹ️ 정보
+            </button>
+        </div>
+    </div>
+
+    <a-scene embedded="" arjs="sourceType: webcam; debugUIEnabled: false; detectionMode: mono_and_matrix; matrixCodeType: 3x3;" vr-mode-ui="enabled: false" renderer="logarithmicDepthBuffer: true; antialias: true; colorManagement: true;" loading-screen="enabled: false" id="arScene">
+        
+        <a-assets>
+            <!-- 도구리 3D 모델
+                 doguri.glb 파일을 같은 폴더에 위치시키면 아래와 같이 src 속성을 지정하여 불러올 수 있습니다. -->
+            <a-asset-item id="doguriModel" src="doguri.glb"></a-asset-item>
+            <!-- 애니메이션 믹서 -->
+            <a-mixin id="doguri-mixin" animation-mixer="clip: *; loop: repeat; repetitions: Infinity;">
+            </a-mixin>
+        </a-assets>
+        
+        <!-- 마커 기반 AR -->
+        <a-marker preset="hiro" id="mainMarker" smooth="true" smoothcount="10" smoothtolerance="0.01" smooththreshold="5">
+            <!-- 도구리 3D 모델 -->
+            <a-entity id="doguriEntity" position="0 0 0" scale="1 1 1" rotation="0 0 0">
+                <!-- doguri.glb 모델을 로드합니다 -->
+                <a-gltf-model id="doguriModel3D" src="#doguriModel" mixin="doguri-mixin" shadow="cast: true; receive: false" animation-mixer="clip: *" crossorigin="anonymous"></a-gltf-model>
+            </a-entity>
+            
+            <!-- 그라운드 그림자 -->
+            <a-circle position="0 -0.1 0" radius="2" color="#000000" opacity="0.3" shadow="receive: true" rotation="-90 0 0">
+            </a-circle>
+            
+            <!-- 환경 조명 효과 -->
+            <a-entity id="environmentLights" position="0 2 0">
+                <a-light type="point" intensity="0.5" color="#4a90e2" position="2 1 2" distance="5"></a-light>
+                <a-light type="point" intensity="0.3" color="#7b68ee" position="-2 1 -2" distance="5"></a-light>
+            </a-entity>
+            
+            <!-- 파티클 이펙트 (하트) -->
+            <a-entity id="heartParticles" position="0 1.5 0" visible="false">
+                <a-text value="💖" position="1 0 0" scale="2 2 2" animation="property: position; to: 1 2 0; loop: true; dur: 2000"></a-text>
+                <a-text value="💕" position="-1 0 0" scale="1.5 1.5 1.5" animation="property: position; to: -1 2.2 0; loop: true; dur: 2500"></a-text>
+                <a-text value="💗" position="0 0 1" scale="1.8 1.8 1.8" animation="property: position; to: 0 2.5 1; loop: true; dur: 1800"></a-text>
+            </a-entity>
+        </a-marker>
+        
+        <!-- 조명 설정 -->
+        <a-light type="ambient" color="#404040" intensity="0.6"></a-light>
+        <a-light type="directional" position="-2 4 2" color="#ffffff" intensity="1" shadow="cast: true; mapSize: 2048 2048;">
+        </a-light>
+        
+        <!-- 카메라 -->
+        <a-entity camera="" look-controls-enabled="false" arjs-look-controls="smoothingFactor: 0.1"></a-entity>
+    </a-scene>
+
+    <!-- 다운로드 버튼 추가 -->
+    <div style="position: fixed; top: 20px; right: 80px; z-index: 1004;">
+        <button onclick="downloadHTML()" style="
+            background: #4a90e2; 
+            color: white; 
+            border: none; 
+            padding: 10px 15px; 
+            border-radius: 20px; 
+            cursor: pointer; 
+            font-weight: bold;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+        ">📥 HTML 다운로드</button>
+    </div>
+
+    <script>
+        // HTML 다운로드 함수
+        function downloadHTML() {
+            const htmlContent = document.documentElement.outerHTML;
+            const blob = new Blob([htmlContent], { type: 'text/html' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'doguri-ar-page.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            
+            // 사용자에게 알림
+            alert('📁 HTML 파일이 다운로드되었습니다!\n\n📋 사용 방법:\n1. doguri.glb 파일을 같은 폴더에 넣어주세요\n2. 웹서버에서 실행하거나 로컬에서 테스트하세요\n3. HTTPS 환경에서 카메라가 정상 작동합니다');
+        }
+
+        let isAnimationPlaying = true;
+        let doguriScale = 1;
+        let isJumping = false;
+        let isSpinning = false;
+        
+        // AR 초기화 및 이벤트 설정
+        document.addEventListener('DOMContentLoaded', function() {
+            initializeAR();
+            setupEventListeners();
+            loadDoguriModel();
+        });
+        
+        function initializeAR() {
+            const marker = document.querySelector('#mainMarker');
+            const status = document.getElementById('status');
+            const modelInfo = document.getElementById('modelInfo');
+            
+            // 마커 감지 이벤트
+            marker.addEventListener('markerFound', function() {
+                status.textContent = '도구리 발견! 🐕';
+                status.classList.add('active');
+                modelInfo.classList.add('show');
+                console.log('도구리 마커 감지됨');
+                
+                // 하트 파티클 효과 활성화
+                setTimeout(() => {
+                    document.getElementById('heartParticles').setAttribute('visible', 'true');
+                }, 500);
+            });
+            
+            marker.addEventListener('markerLost', function() {
+                status.textContent = '마커 탐색 중';
+                status.classList.remove('active');
+                modelInfo.classList.remove('show');
+                document.getElementById('heartParticles').setAttribute('visible', 'false');
+                console.log('마커 손실');
+            });
+        }
+        
+        function setupEventListeners() {
+            // 스케일 슬라이더
+            const scaleSlider = document.getElementById('scaleSlider');
+            scaleSlider.addEventListener('input', function(e) {
+                doguriScale = parseFloat(e.target.value);
+                updateDoguriScale();
+            });
+            
+            // 화면 터치/클릭으로 크기 변경
+            let touchCount = 0;
+            document.addEventListener('click', function(event) {
+                if (event.target.closest('.control-btn') || 
+                    event.target.closest('.info-panel') || 
+                    event.target.closest('.scale-slider')) {
+                    return;
+                }
+                
+                touchCount++;
+                const scales = [1, 1.5, 2, 0.8];
+                doguriScale = scales[touchCount % scales.length];
+                updateDoguriScale();
+                document.getElementById('scaleSlider').value = doguriScale;
+            });
+        }
+        
+        function loadDoguriModel() {
+            const model = document.getElementById('doguriModel3D');
+            
+            model.addEventListener('model-loaded', function() {
+                console.log('도구리 모델 로드 완료!');
+                // 모델이 로드되면 기본 애니메이션 시작
+                setTimeout(() => {
+                    makeDoguriWag();
+                }, 1000);
+            });
+            
+            model.addEventListener('model-error', function(event) {
+                console.error('도구리 모델 로드 실패:', event);
+                // 모델 로드 실패 시 대체 모델 표시
+                showAlternativeDoguri();
+            });
+        }
+        
+        function showAlternativeDoguri() {
+            // GLB 파일이 없는 경우 기본 도형으로 귀여운 강아지 만들기
+            const doguriEntity = document.getElementById('doguriEntity');
+            doguriEntity.innerHTML = `
+                <!-- 몸체 -->
+                <a-sphere position="0 0.5 0" radius="0.4" color="#D2691E" shadow="cast: true"></a-sphere>
+                <!-- 머리 -->
+                <a-sphere position="0 1.2 0" radius="0.3" color="#F4A460" shadow="cast: true"></a-sphere>
+                <!-- 귀 -->
+                <a-sphere position="-0.2 1.4 0.1" radius="0.1" color="#8B4513"></a-sphere>
+                <a-sphere position="0.2 1.4 0.1" radius="0.1" color="#8B4513"></a-sphere>
+                <!-- 눈 -->
+                <a-sphere position="-0.1 1.25 0.25" radius="0.05" color="#000"></a-sphere>
+                <a-sphere position="0.1 1.25 0.25" radius="0.05" color="#000"></a-sphere>
+                <!-- 코 -->
+                <a-sphere position="0 1.15 0.3" radius="0.03" color="#000"></a-sphere>
+                <!-- 꼬리 -->
+                <a-cylinder position="0 0.7 -0.4" radius="0.05" height="0.3" color="#D2691E"
+                           rotation="45 0 0" animation="property: rotation; to: 45 0 20; dir: alternate; loop: true; dur: 800"></a-cylinder>
+                <!-- 다리들 -->
+                <a-cylinder position="-0.2 0.1 0.2" radius="0.05" height="0.3" color="#8B4513"></a-cylinder>
+                <a-cylinder position="0.2 0.1 0.2" radius="0.05" height="0.3" color="#8B4513"></a-cylinder>
+                <a-cylinder position="-0.2 0.1 -0.2" radius="0.05" height="0.3" color="#8B4513"></a-cylinder>
+                <a-cylinder position="0.2 0.1 -0.2" radius="0.05" height="0.3" color="#8B4513"></a-cylinder>
+            `;
+            console.log('대체 도구리 모델 생성됨');
+        }
+        
+        // 도구리 컨트롤 함수들
+        function resetDoguri() {
+            const doguriEntity = document.getElementById('doguriEntity');
+            doguriEntity.setAttribute('position', '0 0 0');
+            doguriEntity.setAttribute('rotation', '0 0 0');
+            doguriEntity.setAttribute('scale', '1 1 1');
+            doguriScale = 1;
+            document.getElementById('scaleSlider').value = 1;
+            
+            // 모든 애니메이션 초기화
+            isJumping = false;
+            isSpinning = false;
+            
+            console.log('도구리 초기화 완료');
+        }
+        
+        function toggleAnimation() {
+            const model = document.getElementById('doguriModel3D');
+            const animBtn = document.getElementById('animBtn');
+            
+            isAnimationPlaying = !isAnimationPlaying;
+            
+            if (isAnimationPlaying) {
+                model.setAttribute('animation-mixer', 'clip: *');
+                animBtn.innerHTML = '⏸️ 일시정지';
+                animBtn.classList.remove('active');
+            } else {
+                model.removeAttribute('animation-mixer');
+                animBtn.innerHTML = '▶️ 재생';
+                animBtn.classList.add('active');
+            }
+        }
+        
+        function makeDoguriBigger() {
+            doguriScale = doguriScale >= 3 ? 1 : doguriScale + 0.5;
+            updateDoguriScale();
+            document.getElementById('scaleSlider').value = doguriScale;
+        }
+        
+        function makeDoguriBounce() {
+            if (isJumping) return;
+            
+            isJumping = true;
+            const doguriEntity = document.getElementById('doguriEntity');
+            
+            doguriEntity.setAttribute('animation__bounce', {
+                property: 'position',
+                to: '0 1.5 0',
+                dur: 500,
+                easing: 'easeOutQuad',
+                dir: 'alternate',
+                loop: 2
+            });
+            
+            setTimeout(() => {
+                isJumping = false;
+                doguriEntity.removeAttribute('animation__bounce');
+            }, 1000);
+        }
+        
+        function spinDoguri() {
+            if (isSpinning) return;
+            
+            isSpinning = true;
+            const doguriEntity = document.getElementById('doguriEntity');
+            
+            doguriEntity.setAttribute('animation__spin', {
+                property: 'rotation',
+                to: '0 720 0',
+                dur: 2000,
+                easing: 'easeInOutQuad'
+            });
+            
+            setTimeout(() => {
+                isSpinning = false;
+                doguriEntity.removeAttribute('animation__spin');
+            }, 2000);
+        }
+        
+        function makeDoguriWag() {
+            // 꼬리 흔들기 애니메이션 (대체 모델용)
+            const tail = document.querySelector('a-cylinder[animation*="rotation"]');
+            if (tail) {
+                tail.play();
+            }
+        }
+        
+        function updateDoguriScale() {
+            const doguriEntity = document.getElementById('doguriEntity');
+            doguriEntity.setAttribute('scale', `${doguriScale} ${doguriScale} ${doguriScale}`);
+        }
+        
+        function toggleInfo() {
+            const infoPanel = document.getElementById('infoPanel');
+            infoPanel.style.display = infoPanel.style.display === 'none' ? 'block' : 'none';
+        }
+        
+        // 에러 핸들링
+        window.addEventListener('error', function(e) {
+            console.error('AR 에러:', e.error);
+        });
+        
+        // 카메라 권한 요청
+        navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+            .then(stream => {
+                console.log('카메라 접근 허용됨');
+                stream.getTracks().forEach(track => track.stop());
+            })
+            .catch(err => {
+                console.error('카메라 접근 거부됨:', err);
+                alert('📱 카메라 접근 권한이 필요합니다.\n브라우저 설정에서 카메라를 허용해주세요.');
+            });
+            
+        // 성능 모니터링
+        setInterval(() => {
+            const scene = document.querySelector('a-scene');
+            if (scene && scene.renderer) {
+                console.log('FPS:', Math.round(1000 / scene.renderer.info.render.calls));
+            }
+        }, 5000);
+    </script>
+
+</body></html>
